@@ -212,16 +212,19 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
 (function(){
   var player = new Audio();
   var current = null;
+  var activeSpeech = null;
   function stop(){
-    player.pause();
+    if(!player.paused){player.pause();}
     if(current){current.classList.remove('playing');current.textContent=current.dataset.icon||'▶';current=null;}
   }
   player.addEventListener('ended', stop);
   function bindPlayButton(btn){
     if(btn.dataset.bound){return;}
     btn.dataset.bound = '1';
+    btn.disabled = !!activeSpeech;
     btn.dataset.icon = btn.textContent;
     btn.addEventListener('click', function(){
+      if(activeSpeech){return;}
       if(current===btn){stop();return;}
       stop();
       player.src = btn.dataset.src;
@@ -335,69 +338,162 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
         unsupported.hidden = false;
         return;
       }
-      var recognition = new Recognition();
-      var okCounted = false;
-      recognition.lang = 'ja-JP';
-      recognition.interimResults = false;
-      recognition.maxAlternatives = 1;
+      function showFailure(message){
+        result.className = 'saysee-result tryagain';
+        result.textContent = message;
+        replay.hidden = true;
+      }
       mic.addEventListener('click', function(){
+        if(activeSpeech || mic.disabled){return;}
         stop();
         replay.hidden = true;
         replay.innerHTML = '';
         result.className = 'saysee-result listening';
-        result.textContent = 'Listening...';
+        result.textContent = 'Starting microphone... Allow access if asked.';
+        // A fresh recognizer isolates late events from earlier attempts.
+        var recognition;
+        try{recognition = new Recognition();}catch(e){
+          showFailure('Speech recognition is unavailable. Please reload this page.');
+          return;
+        }
+        var attempt = {completed:false, started:false, okCounted:false};
+        activeSpeech = attempt;
         mic.disabled = true;
+        document.querySelectorAll('[data-src]').forEach(function(btn){btn.disabled = true;});
+        recognition.lang = 'ja-JP';
+        recognition.continuous = false;
+        recognition.interimResults = false;
+        recognition.maxAlternatives = 1;
+        var watchdog, endTimer, releaseTimer, deadline;
+        function isCurrent(){return activeSpeech === attempt;}
+        function release(){
+          if(!isCurrent()){return;}
+          clearTimeout(watchdog);
+          clearTimeout(endTimer);
+          clearTimeout(releaseTimer);
+          activeSpeech = null;
+          mic.disabled = false;
+          document.querySelectorAll('[data-src]').forEach(function(btn){btn.disabled = false;});
+        }
+        function abort(){try{recognition.abort();}catch(e){}}
+        function settle(message, cancel){
+          if(!isCurrent() || attempt.completed){return;}
+          attempt.completed = true;
+          clearTimeout(watchdog);
+          if(message){showFailure(message);}
+          // Prefer natural end after a final result; do not interrupt normal iOS sessions.
+          // Recover the UI even when a browser never sends end after an error/abort.
+          endTimer = setTimeout(function(){
+            if(!isCurrent()){return;}
+            abort();
+            if(isCurrent() && !releaseTimer){releaseTimer = setTimeout(release, 300);}
+          }, 2000);
+          if(cancel){abort();}
+        }
+        function armWatchdog(ms){
+          clearTimeout(watchdog);
+          deadline = Date.now() + ms;
+          watchdog = setTimeout(function(){
+            settle('No response. Please try again. If it keeps happening, reload this page.', true);
+          }, ms);
+        }
+        attempt.cancel = function(){
+          if(isCurrent() && attempt.completed){abort();}
+          else{settle('Microphone stopped. Please try again.', true);}
+        };
+        recognition.addEventListener('audiostart', function(){
+          if(!isCurrent() || attempt.completed){abort();}
+        });
+        recognition.addEventListener('start', function(){
+          // Permission may be granted after this attempt has already timed out.
+          if(!isCurrent() || attempt.completed){abort();return;}
+          if(attempt.started){return;}
+          attempt.started = true;
+          result.textContent = 'Listening...';
+          armWatchdog(15000);
+        });
+        recognition.addEventListener('speechend', function(){
+          if(!isCurrent() || attempt.completed){return;}
+          result.textContent = 'Checking...';
+          // speechend is not a final result or a disconnection. Allow final results to arrive.
+          armWatchdog(Math.max(0, Math.min(5000, deadline - Date.now())));
+        });
+        recognition.addEventListener('result', function(event){
+          if(!isCurrent() || attempt.completed){return;}
+          var transcript = '';
+          var finalResult = false;
+          for(var i=event.resultIndex || 0; event.results && i<event.results.length; i++){
+            if(event.results[i].isFinal !== false && event.results[i][0]){
+              transcript = event.results[i][0].transcript || '';
+              finalResult = true;
+              break;
+            }
+          }
+          if(!finalResult){return;}
+          var match = null;
+          speechKeys(transcript).some(function(key){
+            match = byPhrase[key] || null;
+            return !!match;
+          });
+          if(match){
+            result.className = 'saysee-result success';
+            result.textContent = '✓ Recognized: ' + match.romaji + ' — Nice!';
+            if(!attempt.okCounted && window.goatcounter && window.goatcounter.count){
+              try{window.goatcounter.count({path:'saysee-ok', title:'Say It & See OK', event:true});}catch(e){}
+              attempt.okCounted = true;
+            }
+          }else{
+            var suggestion = closestPhrase(transcript, searchable);
+            result.className = 'saysee-result tryagain';
+            if(suggestion){
+              result.innerHTML = 'Close! Did you mean: ' + escapeHtml(suggestion.romaji) + '?';
+              replay.innerHTML = '<button class="play-all" data-src="' + escapeHtml(suggestion.src) + '">▶ Listen to that phrase</button>';
+              bindPlayButton(replay.querySelector('[data-src]'));
+              replay.hidden = false;
+            }else{
+              result.textContent = "Hmm, I couldn't catch that — listen once more and try again!";
+              replay.hidden = true;
+            }
+          }
+          settle(null, false);
+        });
+        recognition.addEventListener('nomatch', function(){
+          settle('No match. Please try again.', false);
+        });
+        recognition.addEventListener('error', function(event){
+          var messages = {
+            'not-allowed':'Microphone access was denied. Allow access in your browser and try again.',
+            'service-not-allowed':'Speech recognition is unavailable. Try another supported browser.',
+            'audio-capture':'Microphone unavailable. Close other audio apps and try again.',
+            'network':'Connection problem. Please try again.',
+            'no-speech':'No speech heard. Please try again.',
+            'aborted':'Microphone stopped. Please try again.'
+          };
+          settle(messages[event.error] || 'No response. Please try again.', false);
+        });
+        recognition.addEventListener('end', function(){
+          if(!isCurrent()){return;}
+          if(!attempt.completed){
+            attempt.completed = true;
+            showFailure('No speech heard. Please try again.');
+          }
+          clearTimeout(watchdog);
+          clearTimeout(endTimer);
+          // Do not restart automatically: each attempt needs a new user gesture.
+          if(!releaseTimer){releaseTimer = setTimeout(release, 300);}
+        });
+        // This also bounds the wait for an unanswered permission prompt or missing start event.
+        armWatchdog(30000);
         try{
           recognition.start();
-          okCounted = false;
           if(window.goatcounter && window.goatcounter.count){
-            window.goatcounter.count({path:'saysee-start', title:'Say It & See start', event:true});
+            try{window.goatcounter.count({path:'saysee-start', title:'Say It & See start', event:true});}catch(e){}
           }
         }catch(e){
-          mic.disabled = false;
-          result.className = 'saysee-result tryagain';
-          result.textContent = 'Please wait a moment and try again.';
+          settle(e.name === 'NotAllowedError' ?
+            'Microphone access was denied. Allow access in your browser and try again.' :
+            'Could not start the microphone. Please try again. If it keeps happening, reload this page.', true);
         }
-      });
-      recognition.addEventListener('result', function(event){
-        var transcript = '';
-        if(event.results && event.results[0] && event.results[0][0]){
-          transcript = event.results[0][0].transcript || '';
-        }
-        console.log('Say It & See heard:', transcript);
-        var match = null;
-        speechKeys(transcript).some(function(key){
-          match = byPhrase[key] || null;
-          return !!match;
-        });
-        if(match){
-          result.className = 'saysee-result success';
-          result.textContent = '✓ Recognized: ' + match.romaji + ' — Nice!';
-          if(!okCounted && window.goatcounter && window.goatcounter.count){
-            window.goatcounter.count({path:'saysee-ok', title:'Say It & See OK', event:true});
-            okCounted = true;
-          }
-        }else{
-          var suggestion = closestPhrase(transcript, searchable);
-          result.className = 'saysee-result tryagain';
-          if(suggestion){
-            result.innerHTML = 'Close! Did you mean: ' + escapeHtml(suggestion.romaji) + '?';
-            replay.innerHTML = '<button class="play-all" data-src="' + escapeHtml(suggestion.src) + '">▶ Listen to that phrase</button>';
-            bindPlayButton(replay.querySelector('[data-src]'));
-            replay.hidden = false;
-          }else{
-            result.textContent = "Hmm, I couldn't catch that — listen once more and try again!";
-            replay.hidden = true;
-          }
-        }
-      });
-      recognition.addEventListener('error', function(){
-        result.className = 'saysee-result tryagain';
-        result.textContent = "Hmm, I couldn't catch that — listen once more and try again!";
-        replay.hidden = true;
-      });
-      recognition.addEventListener('end', function(){
-        mic.disabled = false;
       });
     });
   }
@@ -431,6 +527,10 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
     if(best && best.score >= 0.55){return best.entry;}
     return null;
   }
+  window.addEventListener('pagehide', function(){if(activeSpeech){activeSpeech.cancel();}});
+  document.addEventListener('visibilitychange', function(){
+    if(document.hidden && activeSpeech){activeSpeech.cancel();}
+  });
   initSayItAndSee();
 })();
 </script>
