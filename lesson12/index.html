@@ -50,6 +50,12 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
 .saysee-mic{border:none;background:#0F6E56;color:#fff;font-family:inherit;font-size:14px;font-weight:900;border-radius:24px;padding:10px 18px;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.14)}
 .saysee-mic:disabled{opacity:.65;cursor:wait}
 .saysee-hint{font-size:11px;color:#888;margin-top:10px;font-style:italic}
+/* BEGIN APPLE SPEECH NOTICE */
+.saysee-apple-note{margin:12px 0;padding:12px;border:1px solid #d9c9a5;border-radius:8px;background:#fff9ed;color:#514631;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.saysee-apple-note[hidden]{display:none}
+.saysee-apple-note p{margin:6px 0 0}
+.saysee-apple-note .checked{font-size:11px}
+/* END APPLE SPEECH NOTICE */
 .saysee-unsupported{font-size:12px;color:#777;font-weight:700}
 .saysee-result{font-size:13px;font-weight:800;margin-top:12px;min-height:22px}
 .saysee-result.success{color:#0F6E56}
@@ -192,6 +198,11 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
         <button class="saysee-mic" type="button">🎤 Try any phrase!</button>
         <p class="saysee-unsupported" hidden>Voice check works on Chrome, Edge, or Safari.</p>
       </div>
+      <aside class="saysee-apple-note" hidden>
+        <strong>Note for iPhone and iPad users</strong>
+        <p>Speech recognition may not work reliably due to known browser issues. If you experience problems, you can still listen to the model audio and practice speaking aloud.</p>
+        <p class="checked">Last checked: December 14, 2026</p>
+      </aside>
       <div class="saysee-result" aria-live="polite"></div>
       <div class="saysee-replay" hidden>
         <button class="play-all" data-src="l12_say_all.mp3">▶ Listen to Phrases to Say</button>
@@ -313,34 +324,8 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
       return true;
     });
   }
-  // iPhone/iPad only: WebKit bug 321436 workaround (author's iPhone test 2026-12-14: 10/10).
-  // A short on-device Japanese voice cue, a 400 ms pause, then one recognition session
-  // (continuous=false) that is never stopped or aborted when it ends normally.
-  var speechCueFailures = 0;
-  function isAppleMobile(){
-    var nav = window.navigator;
-    if(!nav){return false;}
-    var ua = nav.userAgent || '';
-    if(/iPhone|iPad|iPod/.test(ua)){return true;}
-    // iPadOS desktop-class browsing reports a Mac user agent; Macs have no multi-touch screen.
-    return /Macintosh/.test(ua) && nav.maxTouchPoints > 1;
-  }
-  function speechCueVoice(){
-    if(speechCueFailures >= 2 || !isAppleMobile()){return null;}
-    var synth = window.speechSynthesis;
-    if(!synth || !window.SpeechSynthesisUtterance || !synth.getVoices){return null;}
-    var voices = [];
-    try{voices = synth.getVoices() || [];}catch(e){return null;}
-    for(var i=0;i<voices.length;i++){
-      if(voices[i] && voices[i].localService === true && /^ja(?:-|$)/i.test(voices[i].lang || '')){return voices[i];}
-    }
-    return null;
-  }
   function initSayItAndSee(){
     var Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if(isAppleMobile() && window.speechSynthesis && window.speechSynthesis.getVoices){
-      try{window.speechSynthesis.getVoices();}catch(e){}
-    }
     document.querySelectorAll('.saysee').forEach(function(section){
       var dataEl = section.querySelector('.saysee-data');
       var mic = section.querySelector('.saysee-mic');
@@ -369,24 +354,23 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
         result.textContent = message;
         replay.hidden = true;
       }
-      function listen(cueAttempt){
+      mic.addEventListener('click', function(){
+        if(activeSpeech || mic.disabled){return;}
+        stop();
+        replay.hidden = true;
+        replay.innerHTML = '';
+        result.className = 'saysee-result listening';
+        result.textContent = 'Starting microphone... Allow access if asked.';
         // A fresh recognizer isolates late events from earlier attempts.
         var recognition;
         try{recognition = new Recognition();}catch(e){
-          if(cueAttempt && activeSpeech === cueAttempt){
-            activeSpeech = null;
-            mic.disabled = false;
-            document.querySelectorAll('[data-src]').forEach(function(btn){btn.disabled = false;});
-          }
           showFailure('Speech recognition is unavailable. Please reload this page.');
           return;
         }
-        var attempt = cueAttempt || {completed:false, started:false, okCounted:false};
-        if(!cueAttempt){
-          activeSpeech = attempt;
-          mic.disabled = true;
-          document.querySelectorAll('[data-src]').forEach(function(btn){btn.disabled = true;});
-        }
+        var attempt = {completed:false, started:false, okCounted:false};
+        activeSpeech = attempt;
+        mic.disabled = true;
+        document.querySelectorAll('[data-src]').forEach(function(btn){btn.disabled = true;});
         recognition.lang = 'ja-JP';
         recognition.continuous = false;
         recognition.interimResults = false;
@@ -403,23 +387,18 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
           document.querySelectorAll('[data-src]').forEach(function(btn){btn.disabled = false;});
         }
         function abort(){try{recognition.abort();}catch(e){}}
-        function armEndFallback(ms){
-          clearTimeout(endTimer);
-          endTimer = setTimeout(function(){
-            if(!isCurrent()){return;}
-            abort();
-            if(isCurrent() && !releaseTimer){releaseTimer = setTimeout(release, 300);}
-          }, ms);
-        }
-        function settle(message, cancel, normalResult){
+        function settle(message, cancel){
           if(!isCurrent() || attempt.completed){return;}
           attempt.completed = true;
           clearTimeout(watchdog);
           if(message){showFailure(message);}
           // Prefer natural end after a final result; do not interrupt normal iOS sessions.
           // Recover the UI even when a browser never sends end after an error/abort.
-          // iPhone/iPad cue mode: a normal result waits up to 30 s for its natural end.
-          armEndFallback(attempt.cue && normalResult ? 30000 : 2000);
+          endTimer = setTimeout(function(){
+            if(!isCurrent()){return;}
+            abort();
+            if(isCurrent() && !releaseTimer){releaseTimer = setTimeout(release, 300);}
+          }, 2000);
           if(cancel){abort();}
         }
         function armWatchdog(ms){
@@ -430,11 +409,7 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
           }, ms);
         }
         attempt.cancel = function(){
-          if(isCurrent() && attempt.completed){
-            abort();
-            // After an explicit cancel (page hidden/left), cue mode also recovers within 2 s.
-            if(attempt.cue && !releaseTimer){armEndFallback(2000);}
-          }
+          if(isCurrent() && attempt.completed){abort();}
           else{settle('Microphone stopped. Please try again.', true);}
         };
         recognition.addEventListener('audiostart', function(){
@@ -491,7 +466,7 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
               replay.hidden = true;
             }
           }
-          settle(null, false, true);
+          settle(null, false);
         });
         recognition.addEventListener('nomatch', function(){
           settle('No match. Please try again.', false);
@@ -518,7 +493,6 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
           // Do not restart automatically: each attempt needs a new user gesture.
           if(!releaseTimer){releaseTimer = setTimeout(release, 300);}
         });
-        if(cueAttempt){result.textContent = 'Starting microphone... Allow access if asked.';}
         // This also bounds the wait for an unanswered permission prompt or missing start event.
         armWatchdog(30000);
         try{
@@ -531,77 +505,6 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
             'Microphone access was denied. Allow access in your browser and try again.' :
             'Could not start the microphone. Please try again. If it keeps happening, reload this page.', true);
         }
-      }
-      function cueThenListen(voice){
-        var attempt = {completed:false, started:false, okCounted:false, cue:true};
-        var cueTimer, gapTimer, cueDone = false;
-        activeSpeech = attempt;
-        mic.disabled = true;
-        document.querySelectorAll('[data-src]').forEach(function(btn){btn.disabled = true;});
-        function finish(message){
-          if(activeSpeech !== attempt || attempt.completed){return;}
-          attempt.completed = true;
-          clearTimeout(cueTimer);
-          clearTimeout(gapTimer);
-          showFailure(message);
-          activeSpeech = null;
-          mic.disabled = false;
-          document.querySelectorAll('[data-src]').forEach(function(btn){btn.disabled = false;});
-        }
-        function cueFailed(){
-          if(activeSpeech !== attempt || attempt.completed){return;}
-          speechCueFailures++;
-          try{window.speechSynthesis.cancel();}catch(e){}
-          finish(speechCueFailures >= 2 ?
-            'The voice cue is not working. Tap the mic again to speak without it.' :
-            'The voice cue did not play. Please tap the mic again.');
-        }
-        // Cancelled during the cue or the 400 ms pause: the microphone is never started.
-        attempt.cancel = function(){
-          if(activeSpeech !== attempt || attempt.completed){return;}
-          try{window.speechSynthesis.cancel();}catch(e){}
-          finish('Microphone stopped. Please try again.');
-        };
-        var utterance;
-        try{utterance = new window.SpeechSynthesisUtterance('話してください。');}catch(e){cueFailed();return;}
-        attempt.utterance = utterance; // keep a reference so iOS delivers the end event
-        utterance.lang = 'ja-JP';
-        utterance.voice = voice;
-        utterance.rate = 1;
-        utterance.volume = 1;
-        utterance.addEventListener('end', function(){
-          if(activeSpeech !== attempt || attempt.completed || cueDone){return;}
-          cueDone = true;
-          clearTimeout(cueTimer);
-          speechCueFailures = 0;
-          gapTimer = setTimeout(function(){
-            if(activeSpeech !== attempt || attempt.completed){return;}
-            // The page may already be hidden even if visibilitychange has not run yet.
-            if(document.hidden){attempt.cancel();return;}
-            listen(attempt);
-          }, 400);
-        });
-        utterance.addEventListener('error', function(){
-          if(cueDone){return;}
-          cueFailed();
-        });
-        cueTimer = setTimeout(function(){if(!cueDone){cueFailed();}}, 10000);
-        result.textContent = '🔊 “Hanashite kudasai” (Please speak). Wait for “Listening...”, then speak.';
-        try{window.speechSynthesis.speak(utterance);}catch(e){cueFailed();}
-      }
-      mic.addEventListener('click', function(){
-        if(activeSpeech || mic.disabled){return;}
-        stop();
-        replay.hidden = true;
-        replay.innerHTML = '';
-        result.className = 'saysee-result listening';
-        var cueVoice = speechCueVoice();
-        if(cueVoice){
-          cueThenListen(cueVoice);
-          return;
-        }
-        result.textContent = 'Starting microphone... Allow access if asked.';
-        listen(null);
       });
     });
   }
@@ -641,6 +544,17 @@ details.answer p{color:#0F6E56;font-weight:800;padding:4px 0 0}
   });
   initSayItAndSee();
 })();
+// BEGIN APPLE SPEECH NOTICE: display only, independent of recognition controls.
+(function(){
+  var nav = window.navigator || {};
+  var ua = nav.userAgent || '';
+  var appleMobile = /iPhone|iPad/.test(ua) ||
+    (/Macintosh/.test(ua) && (nav.maxTouchPoints || 0) > 1);
+  document.querySelectorAll('.saysee-apple-note').forEach(function(note){
+    note.hidden = !appleMobile;
+  });
+})();
+// END APPLE SPEECH NOTICE
 </script>
 </body>
 </html>
